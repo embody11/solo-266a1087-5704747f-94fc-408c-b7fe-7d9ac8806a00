@@ -14,6 +14,13 @@
 ``GET /api/blocks/<id>/read`` 在读取开始时抓取当时最新已确认版本号，
 随后只读取该不可变版本文件，因此返回的一定是读取开始瞬间最近一次
 确认的完整内容；未确认（prepare 未 commit）的数据任何时候都不可见。
+
+副本模型
+--------
+``POST /api/replicas`` 用给定副本名创建一份独立数据卷副本：开始时对源卷做
+一次快照枚举，只复制各块当时的已确认版本；复制在源卷锁外进行，期间源卷
+读块与提交写入都能完成。副本以整体原子 rename 出现，失败/中断不会留下
+可挂载的半成品，重启后可用同名重试，已完成的同名副本不会被覆盖。
 """
 
 from __future__ import annotations
@@ -29,6 +36,7 @@ from threading import RLock
 from typing import Callable, Optional
 
 from .lease import LeaseError, LeaseManager
+from .replica import ReplicaError, ReplicaManager
 from .storage import BlockStore, StorageError
 
 try:  # 允许在未安装 Flask 的环境中仅使用 lease/storage 子模块跑语义测试
@@ -78,6 +86,8 @@ def create_app(
     data_dir: Optional[str] = None,
     ttl_seconds: Optional[float] = None,
     clock: Optional[Callable[[], float]] = None,
+    replica_copy_delay: Optional[float] = None,
+    replica_manager: Optional[ReplicaManager] = None,
 ) -> "Flask":
     if Flask is None:  # pragma: no cover - 仅测试环境命中
         raise ModuleNotFoundError(
@@ -90,6 +100,8 @@ def create_app(
     ttl_seconds = ttl_seconds if ttl_seconds is not None else float(
         os.environ.get("LEASE_TTL_SECONDS", "20")
     )
+    if replica_copy_delay is None:
+        replica_copy_delay = float(os.environ.get("REPLICA_COPY_DELAY_SECONDS", "0"))
 
     store = BlockStore(data_dir)
     leases = LeaseManager(ttl_seconds, clock)
@@ -103,6 +115,15 @@ def create_app(
         event_log.appendleft(
             {"time": clock(), "kind": kind, "message": message, **extra}
         )
+
+    replicas = replica_manager or ReplicaManager(
+        data_dir,
+        store,
+        clock,
+        copy_delay=replica_copy_delay,
+        log=log_event,
+    )
+    app.config["_replica_manager"] = replicas
 
     def json_body() -> dict:
         if not request.is_json:
@@ -154,6 +175,10 @@ def create_app(
     @app.errorhandler(StorageError)
     def handle_storage_error(err: StorageError):
         return jsonify({"error": str(err)}), 400
+
+    @app.errorhandler(ReplicaError)
+    def handle_replica_error(err: ReplicaError):
+        return jsonify({"error": err.message, "details": err.details}), err.status_code
 
     # ------------------------------------------------------------------ #
     # 页面
@@ -217,9 +242,42 @@ def create_app(
                     "lease": leases.status(),
                     "pending_writes": [w.to_dict() for w in pending.values()],
                     "blocks": [vars(v) for v in store.list_blocks()],
+                    "replicas": replicas.list_completed(),
+                    "replica_jobs": replicas.list_jobs(),
+                    "replica_dir": replicas.replicas_dir,
                     "events": list(event_log),
                 }
             )
+
+    # ------------------------------------------------------------------ #
+    # 共享卷副本（接管前演练文件系统修复）
+    # ------------------------------------------------------------------ #
+    @app.get("/api/replicas")
+    def list_replicas():
+        return jsonify(
+            {
+                "replicas": replicas.list_completed(),
+                "jobs": replicas.list_jobs(),
+                "replicas_dir": replicas.replicas_dir,
+            }
+        )
+
+    @app.post("/api/replicas")
+    def create_replica():
+        body = json_body()
+        raw_name = body.get("name")
+        # 同步创建：返回时要么已完成（status=completed），要么失败（failed）。
+        # 整个复制过程不持有源卷存储锁，源卷读块与提交写入不受影响。
+        job = replicas.create(raw_name)
+        if job["status"] == "completed":
+            return jsonify({"job": job, "replica": job["replica"]}), 201
+        return jsonify(
+            {
+                "error": f"副本 {job['name']} 创建失败：{job['error']}",
+                "job": job,
+                "replica": None,
+            }
+        ), 500
 
     # ------------------------------------------------------------------ #
     # 两阶段写入

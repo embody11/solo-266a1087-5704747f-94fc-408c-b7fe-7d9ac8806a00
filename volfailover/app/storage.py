@@ -27,6 +27,44 @@ class StorageError(Exception):
     """存储层错误（块名非法等）。"""
 
 
+def atomic_write_bytes(path: str, data: bytes) -> None:
+    """临时文件 + fsync + 原子 rename：读者永远不会看到半个文件。"""
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp-", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+
+
+def atomic_write_json(path: str, payload: dict) -> None:
+    raw = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    atomic_write_bytes(path, raw)
+
+
+def fsync_directory(path: str) -> None:
+    """尽力把目录项刷盘（Linux 上用于 rename 的持久化）。"""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 @dataclass(frozen=True)
 class BlockVersion:
     block_id: str
@@ -104,6 +142,26 @@ class BlockStore:
                     with open(meta_path, "r", encoding="utf-8") as fh:
                         result.append(BlockVersion(**json.load(fh)))
         return result
+
+    def snapshot_latest_versions(self) -> list[BlockVersion]:
+        """一次性取得每个块当时最新已确认版本的元数据（副本创建的快照点）。
+
+        整个枚举在同一把锁内完成，返回后调用方可以在锁外慢慢读取这些
+        不可变版本文件，期间源卷仍可正常提交新版本 / 被读取。
+        """
+        return self.list_blocks()
+
+    def read_version(self, block_id: str, version: int) -> bytes:
+        """读取某个块指定已确认版本的完整内容（版本文件生成后不可变）。"""
+        self.validate_block_id(block_id)
+        path = os.path.join(self._block_dir(block_id), f"v{int(version):06d}")
+        try:
+            with open(path, "rb") as fh:
+                return fh.read()
+        except FileNotFoundError as exc:
+            raise StorageError(
+                f"块 {block_id} 的版本 v{int(version):06d} 不存在"
+            ) from exc
 
     def commit(
         self,

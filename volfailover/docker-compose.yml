@@ -9,8 +9,12 @@ services:
       # 租约有效期（秒）。演示场景设短一点，便于观察到期接管。
       LEASE_TTL_SECONDS: "20"
       VOL_DATA_DIR: "/data"
+      # 副本创建时每块的人工复制延迟（秒），便于在页面上观察「复制期间源卷
+      # 仍可读块/提交」。生产演练可设为 0。
+      REPLICA_COPY_DELAY_SECONDS: "0"
     volumes:
-      # 模拟的共享数据卷：容器内对块的实际读写落在宿主机 ./data 上
+      # 模拟的共享数据卷：容器内对块的实际读写落在宿主机 ./data 上；
+      # 副本创建在 ./data/replicas/<副本名>，页面展示的即容器内路径。
       - ./data:/data
     restart: unless-stopped
     healthcheck:
@@ -18,3 +22,22 @@ services:
       interval: 10s
       timeout: 3s
       retries: 5
+
+  # 第二实例（可选）：把页面上创建好的副本目录直接挂成另一实例的数据卷，
+  # 验证副本可独立读写。先启动主服务并在页面创建副本，再执行：
+  #   REPLICA_NAME=repair-1 docker compose --profile replica up replica
+  # 访问 http://localhost:8001（它读写的是副本卷，源实例不会看到这些写）。
+  replica:
+    build: .
+    image: volfailover:latest
+    container_name: volfailover-replica
+    profiles: ["replica"]
+    ports:
+      - "8001:8000"
+    environment:
+      LEASE_TTL_SECONDS: "20"
+      VOL_DATA_DIR: "/data"
+    volumes:
+      # 副本目录即一份完整数据卷；挂给第二实例后与源卷各自独立读写。
+      - ./data/replicas/${REPLICA_NAME:-repair-1}:/data
+    restart: unless-stopped

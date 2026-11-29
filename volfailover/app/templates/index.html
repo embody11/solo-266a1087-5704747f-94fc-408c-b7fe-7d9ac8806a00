@@ -74,6 +74,18 @@
     .muted { color: var(--mut); }
     .countdown { font-variant-numeric: tabular-nums; font-weight: 600; }
     .countdown.low { color: var(--warn); }
+    .k-replica-created, .k-replica-started { color: var(--info); }
+    .k-replica-failed { color: var(--err); }
+    .path { font-family: ui-monospace, Menlo, monospace; font-size: 12px;
+            background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+            padding: 6px 8px; word-break: break-all; display: inline-block; }
+    .badge.completed { background: #14532d; color: #bbf7d0; }
+    .badge.running { background: #1e3a8a; color: #bfdbfe; }
+    .badge.failed { background: #450a0a; color: #fecaca; }
+    .progress { height: 6px; border-radius: 999px; background: var(--bg);
+                border: 1px solid var(--line); overflow: hidden; margin-top: 6px; }
+    .progress > i { display: block; height: 100%; background: var(--info); width: 0; transition: width .2s; }
+    .hint { font-size: 12px; color: var(--mut); margin: 4px 0 0; }
   </style>
 </head>
 <body>
@@ -93,6 +105,36 @@
 <div class="grid">
   <div class="card" id="card-host-a"></div>
   <div class="card" id="card-host-b"></div>
+
+  <div class="card full" id="card-replica">
+    <h2>共享卷副本（演练文件系统修复）</h2>
+    <p class="hint">
+      输入副本名后，服务只取开始创建时原卷各块最新的确认版复制到新目录。
+      复制期间原卷的读块与提交写入照常可用；创建成功后下方给出可直接挂到
+      另一实例（把它的 <code>VOL_DATA_DIR</code> 指向该目录）的副本目录，两卷此后独立读写。
+      复制失败或服务中途退出不会留下可挂载副本；重启后可用同名重试，已完成的同名副本不会被覆盖。
+    </p>
+    <div class="row" style="margin-top:10px;align-items:flex-end">
+      <div style="flex:1;min-width:220px">
+        <label for="replica-name">副本名（目录名）</label>
+        <input id="replica-name" placeholder="例如 repair-1" autocomplete="off">
+      </div>
+      <button class="primary" id="replica-create">创建副本</button>
+    </div>
+    <div class="msg" id="replica-msg"></div>
+
+    <h2 style="margin-top:16px">已完成副本（可挂载）</h2>
+    <table>
+      <thead><tr><th>副本名</th><th>块数</th><th>总字节</th><th>创建时间</th><th>目录（可直接挂到另一实例）</th></tr></thead>
+      <tbody id="replicas-body"><tr><td colspan="5" class="muted">暂无已完成副本</td></tr></tbody>
+    </table>
+
+    <h2 style="margin-top:16px">创建任务</h2>
+    <table>
+      <thead><tr><th>副本名</th><th>状态</th><th>进度</th><th>起始时间</th><th>说明</th></tr></thead>
+      <tbody id="replica-jobs-body"><tr><td colspan="5" class="muted">暂无创建任务</td></tr></tbody>
+    </table>
+  </div>
 
   <div class="card full">
     <h2>数据卷上的数据块（仅含已确认版本）</h2>
@@ -135,7 +177,9 @@ function fmtTime(ts) {
   return new Date(ts * 1000).toLocaleTimeString("zh-CN", { hour12: false });
 }
 function esc(s) {
-  return String(s).replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+  return String(s).replace(/[&<>"']/g, c => (
+    { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]
+  ));
 }
 
 function buildHostCard(host) {
@@ -317,6 +361,87 @@ function renderLog() {
       <span class="k-${esc(e.kind)}">${esc(e.message)}</span></div>`).join("");
 }
 
+function copyPath(text) {
+  if (navigator.clipboard) {
+    navigator.clipboard.writeText(text).then(
+      () => showReplicaMsg("已复制目录：" + text, true),
+      () => showReplicaMsg("请手动选择复制目录：" + text, false));
+  } else {
+    showReplicaMsg("请手动选择复制目录：" + text, false);
+  }
+}
+
+function renderReplicas() {
+  const replicas = state.replicas || [];
+  const body = document.getElementById("replicas-body");
+  if (!replicas.length) {
+    body.innerHTML = '<tr><td colspan="5" class="muted">暂无已完成副本</td></tr>';
+  } else {
+    body.innerHTML = replicas.map(r => `
+      <tr><td><b>${esc(r.name)}</b></td><td>${r.block_count}</td><td>${r.total_bytes}</td>
+      <td>${fmtTime(r.created_at)}</td>
+      <td><span class="path" title="可直接挂到另一实例的卷目录">${esc(r.path)}</span>
+        <button data-act="copy" data-path="${esc(r.path)}">复制路径</button></td></tr>`).join("");
+    body.querySelectorAll('[data-act="copy"]').forEach(btn => {
+      btn.onclick = () => copyPath(btn.dataset.path);
+    });
+  }
+
+  const jobs = state.replica_jobs || [];
+  const jb = document.getElementById("replica-jobs-body");
+  if (!jobs.length) {
+    jb.innerHTML = '<tr><td colspan="5" class="muted">暂无创建任务</td></tr>';
+    return;
+  }
+  jb.innerHTML = jobs.map(j => {
+    const total = j.blocks_total || 0;
+    const done = j.blocks_copied || 0;
+    const pct = total ? Math.min(100, Math.round(done * 100 / total)) : (j.status === "completed" ? 100 : 0);
+    const label = j.status === "completed" ? "已完成（可挂载）"
+      : j.status === "failed" ? "失败（未生成可挂载副本，可同名重试）"
+      : `复制中 ${done}/${total}`;
+    const note = j.status === "completed" ? esc(j.path || "")
+      : j.status === "failed" ? esc(j.error || "未知错误")
+      : "只复制开始创建时各块的确认版";
+    return `<tr><td>${esc(j.name)}</td>
+      <td><span class="badge ${j.status}">${label}</span></td>
+      <td style="min-width:140px">${done}/${total} 块 · ${j.bytes_copied} 字节
+        <div class="progress"><i style="width:${pct}%"></i></div></td>
+      <td>${fmtTime(j.started_at)}</td>
+      <td class="meta" style="font-size:12px;word-break:break-all">${note}</td></tr>`;
+  }).join("");
+}
+
+function showReplicaMsg(text, ok) {
+  const el = document.getElementById("replica-msg");
+  el.textContent = text;
+  el.className = "msg show " + (ok ? "ok" : "err");
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.remove("show"), 8000);
+}
+
+async function createReplica() {
+  const input = document.getElementById("replica-name");
+  const button = document.getElementById("replica-create");
+  const name = input.value.trim();
+  if (!name) return showReplicaMsg("请先输入副本名", false);
+  button.disabled = true;
+  showReplicaMsg(`正在创建副本 ${name}：复制期间原卷读块与提交仍可用…`, true);
+  try {
+    const r = await api("/api/replicas", { name });
+    if (r.job.status === "completed") {
+      input.value = "";
+      showReplicaMsg(`副本 ${name} 创建完成，可挂载目录：${r.replica.path}`, true);
+    } else {
+      showReplicaMsg(`副本 ${name} 创建失败：${r.job.error}（未生成可挂载副本，可用同名重试）`, false);
+    }
+  } catch (e) {
+    showReplicaMsg("创建失败或被拒：" + e.message, false);
+  }
+  button.disabled = false;
+  poll();
+}
+
 async function poll() {
   try {
     const r = await fetch("/api/state");
@@ -324,11 +449,16 @@ async function poll() {
     lastPollLocal = Date.now();
     document.getElementById("clock").textContent =
       "服务端时间 " + fmtTime(state.server_time);
-    renderLease(); renderTokens(); renderPending(); renderBlocks(); renderLog();
+    renderLease(); renderTokens(); renderPending(); renderBlocks();
+    renderReplicas(); renderLog();
   } catch (e) { /* 轮询失败静默，下一秒重试 */ }
 }
 
 HOSTS.forEach(buildHostCard);
+document.getElementById("replica-create").onclick = createReplica;
+document.getElementById("replica-name").addEventListener("keydown", ev => {
+  if (ev.key === "Enter") createReplica();
+});
 poll();
 setInterval(poll, 1000);
 setInterval(() => { if (state) renderLease(); }, 200);
